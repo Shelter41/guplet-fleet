@@ -1,14 +1,11 @@
-import { execFile, spawn, spawnSync, type ChildProcess } from "node:child_process"
+#!/usr/bin/env node
+import { execFile } from "node:child_process"
 import { readFileSync } from "node:fs"
-import { createRequire } from "node:module"
-import { createInterface } from "node:readline"
 import { drawShader, type Frame, type Key, matchesShortcut, runApp, split, text, truncate, wrap } from "tui"
+import { changeGup, desktopUrl, gupletBin, listEvents, listGups, plain, shipSize, type Action, type FleetEvent, type Gup } from "./guplet.ts"
+import settings from "./settings.json" with { type: "json" }
 
-// A pixel-art harbor of your boat sandboxes. Live ones float at sea, sized by machine type; stopped
-// ones lie in a graveyard under the water. Auth and data go through the `boat` CLI, so its login
-// (`boat login`) is the only one there is. BOAT_FLEET_DEMO=1 runs on a made-up fleet instead.
-const BOAT = process.env.BOAT_BIN ?? "boat"
-const DEMO = process.env.BOAT_FLEET_DEMO === "1"
+const DEMO = process.env.GUPLET_FLEET_DEMO === "1" || process.argv.includes("--demo")
 const here = import.meta.dirname
 
 // ---------- assets (made by tools/ships.cjs and tools/scenes.cjs) ----------
@@ -125,236 +122,137 @@ const CREW: Record<string, number> = { small: 1, default: 2, large: 3, xlarge: 4
 
 // ---------- the fleet ----------
 
-interface Box {
-  id: string
+interface Box extends Gup {
   name: string
+  sprite: string
   state: string
-  type: string
-  health: string
-  createdAt: string
-  stoppedAt: string | null
-  archiveAfter: string | null
-  dataExpiredAt: string | null
 }
-interface Line {
-  id: string
-  at: number
-  kind: "prompt" | "reply" | "tool" | "info"
-  text: string
-}
+
 type Region = "sea" | "deep"
-const regionOf = (state: string): Region =>
-  ["stopped", "stopping", "archived", "archiving"].includes(state) ? "deep" : "sea"
+const regionOf = (state: string): Region => ["paused", "stopped"].includes(state) ? "deep" : "sea"
+const toBox = (gup: Gup): Box => ({
+  ...gup,
+  name: plain(gup.id),
+  sprite: shipSize(gup),
+  state: gup.phase.toLowerCase(),
+})
+
+function imageColor(box: Box) {
+  switch (box.os) {
+    case "claude-code": return 0xd97757
+    case "codex": return 0x10a37f
+    default: return undefined
+  }
+}
 
 let boxes: Box[] = []
-let working = new Set<string>()
-// Which agents each live sandbox runs: the harnesses of its running conversations, newest first,
-// and the last one used, so an idle ship still says whose it is.
-let agents = new Map<string, { running: string[]; last: string; model: string }>()
-
-/** Each harness boat can run, with a color for its flags, crew and name tag. */
-const HARNESSES: { key: string; name: string; color: number }[] = [
-  { key: "claude", name: "claude", color: 0xd97757 },
-  { key: "codex", name: "codex", color: 0x10a37f },
-  { key: "pi", name: "pi", color: 0xb36ae0 },
-  { key: "opencode", name: "opencode", color: 0x9aa3ad },
-  { key: "prime", name: "prime", color: 0xf2efe6 },
-  { key: "kimi", name: "kimi", color: 0x45dec5 },
-  { key: "mistral", name: "mistral", color: 0xffc400 },
-  { key: "antigravity", name: "antigravity", color: 0x4285f4 },
-]
-/** A harness by the name boat reports ("claude-code", "codex", …); unknown ones get grey. */
-const harness = (raw: string) => HARNESSES.find((h) => raw.startsWith(h.key)) ?? { key: raw, name: raw, color: 0x9aa3ad }
-const hex = (c: number) => `#${c.toString(16).padStart(6, "0")}` as `#${string}`
-let loaded = false
 let selId = ""
 let lastSea = ""
 let lastDeep = ""
-let message = "loading fleet…"
-/** The box over the harbor, if one is open, and how far the events in it are scrolled back. */
+let message = ""
+let refreshError = ""
+let fleetRequest = 0
+let refreshing = false
 let panel: "help" | "events" | "details" | null = null
 let scrollBack = 0
-const desktopUrls = new Map<string, string>()
 const HELP: [string, string][] = [
   ["← → tab", "choose a ship"],
   ["↓ / k", "dive to the graveyard"],
   ["↑ / k", "surface"],
-  ["⏎ / d", "open the desktop"],
-  ["e", "events (↑↓ to scroll)"],
-  ["i", "details"],
-  ["r", "resume (raise a wreck)"],
-  ["s s", "stop (fire a cannonball)"],
-  ["x x", "delete, for good"],
+  ["⏎ / d", "open the desktop on a running desktop image"],
+  ["e", "gup events (↑↓ to scroll)"],
+  ["i", "gup details"],
+  ["r", "resume a paused gup or start a stopped gup"],
+  ["p", "pause and keep memory"],
+  ["s s", "stop and keep the disk"],
+  ["x x", "permanently delete"],
   ["g", "refresh"],
-  ["?", "this help"],
+  ["?", "show keys"],
   ["q", "quit"],
 ]
-let confirm: { action: "stop" | "delete"; id: string } | null = null
-let lines: Line[] = []
-let follower: ChildProcess | null = null
-let followingId = ""
-// What we did that the next list may not show yet: it wins until the list agrees, or a while passes.
-const pending = new Map<string, { state: string; at: number }>()
-const deleted = new Map<string, number>()
+let confirm: { action: "stop" | "delete"; id: string; until: number } | null = null
+const changing = new Set<string>()
+let eventRequest = 0
+let events: FleetEvent[] = []
+let eventStatus = ""
 
-function boatJson(args: string[]): Promise<string> {
-  return new Promise((resolve, reject) =>
-    execFile(BOAT, [...args, "--json"], { maxBuffer: 64 << 20 }, (err, out, errOut) =>
-      err ? reject(new Error((errOut || err.message).trim().split("\n").pop())) : resolve(out),
-    ),
-  )
-}
-const jsonl = (out: string) => out.split("\n").filter(Boolean).map((l) => JSON.parse(l))
-
-type Agents = typeof agents
-async function fetchFleet(): Promise<{ list: Box[]; agents: Agents }> {
-  if (DEMO) return demo.fleet()
-  const list = (JSON.parse(await boatJson(["list", "--all"])) as { sandboxes: Box[] }).sandboxes
-  // ponytail: one `convos` call per live sandbox; fine for tens, batch if the API grows an endpoint
-  const live = list.filter((b) => regionOf(b.state) === "sea")
-  const found = await Promise.all(
-    live.map((b) =>
-      boatJson(["convos", b.id])
-        .then((o) => {
-          const convos = jsonl(o)
-            .map((r) => r.data ?? {})
-            .sort((x, y) => String(y.lastPromptAt).localeCompare(String(x.lastPromptAt)))
-          const running = [...new Set(convos.filter((c) => c.running).map((c) => String(c.lastHarness ?? "agent")))]
-          const latest = convos.find((c) => c.running) ?? convos[0]
-          return { running, last: String(latest?.lastHarness ?? ""), model: String(latest?.lastModel ?? "") }
-        })
-        .catch(() => ({ running: [], last: "", model: "" })),
-    ),
-  )
-  return { list, agents: new Map(live.map((b, i) => [b.id, found[i]!])) }
+function updateFleet(next: Box[]) {
+  const previous = new Map(boxes.map((b) => [b.id, b]))
+  for (const b of next) {
+    const was = previous.get(b.id)
+    if (was && regionOf(was.state) !== regionOf(b.state)) startMove(b.id, regionOf(b.state))
+    previous.delete(b.id)
+  }
+  for (const id of previous.keys()) {
+    lastPos.delete(id)
+    moves.delete(id)
+  }
+  boxes = next
+  if (!current()) selId = seaList()[0]?.id ?? deepList()[0]?.id ?? ""
 }
 
-async function refresh() {
+async function refresh(force = false) {
+  if (refreshing && !force) return
+  refreshing = true
+  const request = ++fleetRequest
   try {
-    const { list, agents: found } = await fetchFleet()
-    const now = Date.now()
-    const next = list
-      .filter((b) => !(deleted.has(b.id) && now - deleted.get(b.id)! < 90_000))
-      .map((b) => {
-        const p = pending.get(b.id)
-        if (!p) return b
-        if (regionOf(b.state) === regionOf(p.state) || now - p.at > 90_000) {
-          pending.delete(b.id)
-          return b
-        }
-        return { ...b, state: p.state }
-      })
-    // A sandbox that changed region since the last list sinks or floats up.
-    const before = new Map(boxes.map((b) => [b.id, regionOf(b.state)]))
-    for (const b of next) {
-      const was = before.get(b.id)
-      if (was && was !== regionOf(b.state)) startMove(b.id, regionOf(b.state))
-    }
-    boxes = next
-    agents = found
-    working = new Set([...found].filter(([, a]) => a.running.length).map(([id]) => id))
-    if (!boxes.some((b) => b.id === selId)) selId = seaList()[0]?.id ?? deepList()[0]?.id ?? ""
-    if (!loaded) message = ""
-    loaded = true
-  } catch (e) {
-    message = `boat list failed: ${(e as Error).message}`
+    const next = (DEMO ? demo.list() : await listGups()).map(toBox)
+    if (request !== fleetRequest) return
+    const previousSelection = selId
+    updateFleet(next)
+    refreshError = ""
+    if (panel === "events" && previousSelection !== selId) void loadEvents()
+  } catch (error) {
+    if (request === fleetRequest) refreshError = (error as Error).message
+  } finally {
+    if (request === fleetRequest) refreshing = false
   }
 }
 
-// Big ships take the far lanes and small ones the near, so nothing hides behind a bigger ship.
 const SIZE_ORDER = ["xlarge", "large", "default", "small"]
 const seaList = () =>
-  boxes
-    .filter((b) => regionOf(b.state) === "sea")
-    .sort((a, b) => SIZE_ORDER.indexOf(a.type) - SIZE_ORDER.indexOf(b.type) || a.createdAt.localeCompare(b.createdAt))
+  boxes.filter((b) => regionOf(b.state) === "sea")
+    .sort((a, b) => SIZE_ORDER.indexOf(a.sprite) - SIZE_ORDER.indexOf(b.sprite) || a.createdAt.localeCompare(b.createdAt))
 const deepList = () =>
-  boxes
-    .filter((b) => regionOf(b.state) === "deep")
-    .sort((a, b) => (b.stoppedAt ?? b.createdAt).localeCompare(a.stoppedAt ?? a.createdAt))
+  boxes.filter((b) => regionOf(b.state) === "deep")
+    .sort((a, b) => (b.pausedAt ?? b.createdAt).localeCompare(a.pausedAt ?? a.createdAt))
 const current = () => boxes.find((b) => b.id === selId)
 
-/** Sets a sandbox's state here before the list shows it: what makes a ship sink or rise at once. */
-function setLocal(id: string, state: string) {
-  const b = boxes.find((x) => x.id === id)
-  if (!b) return
-  if (regionOf(b.state) !== regionOf(state)) startMove(id, regionOf(state))
-  b.state = state
-  if (state === "stopping") b.stoppedAt = new Date().toISOString()
-  pending.set(id, { state, at: Date.now() })
+async function loadEvents() {
+  const request = ++eventRequest
+  const box = current()
+  events = []
+  eventStatus = box ? "Reading events…" : "No gup selected"
+  if (!box) return
+  try {
+    const result = DEMO ? demo.events(box.id) : await listEvents(box.id)
+    if (request !== eventRequest) return
+    events = result
+    eventStatus = "No events for this gup"
+  } catch (error) {
+    if (request === eventRequest) eventStatus = `Events failed: ${(error as Error).message}`
+  }
 }
 
-// ---------- the agent's events ----------
-
-function describe(ev: any): Line[] {
-  const d = ev.data ?? {}
-  const body = d.data ?? {}
-  const at = d.timestamp ?? Date.now()
-  const flat = (s: unknown) => String(s ?? "").replace(/\s+/g, " ").trim()
-  if (ev.event !== "chat") return []
-  if (d.type === "prompt") return [{ id: d.id, at, kind: "prompt", text: flat(body.prompt) }]
-  const out: Line[] = []
-  for (const [i, t] of (body.tools ?? []).entries()) {
-    const input = t.use?.input ?? {}
-    const arg = input.command ?? input.file_path ?? input.path ?? input.url ?? JSON.stringify(input)
-    out.push({ id: `${d.id}:t${i}`, at, kind: "tool", text: `${t.use?.name ?? "tool"} ${flat(arg)}` })
-  }
-  if (flat(body.content)) out.push({ id: d.id, at, kind: "reply", text: flat(body.content) })
-  return out
-}
-
-/** Streams the selected sandbox's agent events into `lines`. */
-function follow(box: Box) {
-  if (box.id === followingId) return
-  follower?.kill()
-  follower = null
-  followingId = box.id
-  if (DEMO) {
-    lines = demo.events(box)
-    return
-  }
-  lines = [{ id: "-", at: Date.now(), kind: "info", text: "reading events…" }]
-  const args = ["events", box.id, "--json", ...(regionOf(box.state) === "sea" ? ["--follow"] : [])]
-  const child = spawn(BOAT, args, { stdio: ["ignore", "pipe", "ignore"] })
-  follower = child
-  let first = true
-  const settle = () => {
-    if (first && follower === child) (lines = []), (first = false)
-  }
-  createInterface({ input: child.stdout! }).on("line", (raw) => {
-    if (follower !== child) return
-    settle()
-    let ev
-    try {
-      ev = JSON.parse(raw)
-    } catch {
-      return
+async function run(action: Action, box: Box) {
+  changing.add(box.id)
+  message = `${action} · ${box.name}…`
+  if (action === "stop" || (action === "delete" && regionOf(box.state) === "sea")) fireAt(box.id)
+  try {
+    if (DEMO) await demo.run(action, box.id)
+    else await changeGup(action, box.id)
+    if (action === "delete") {
+      const target = placed.find((p) => p.box.id === box.id)
+      if (target) booms.push({ x: target.x + target.w / 2, y: target.y - 4, t0: clock, big: true })
     }
-    for (const line of describe(ev)) {
-      // A message the agent is still writing comes again under the same id: replace it.
-      const at = lines.findIndex((l) => l.id === line.id)
-      if (at >= 0) lines[at] = line
-      else lines.push(line)
-    }
-    if (lines.length > 500) lines.splice(0, lines.length - 500)
-  })
-  child.on("exit", () => {
-    if (follower !== child) return
-    settle()
-    if (lines.length === 0) lines = [{ id: "-", at: Date.now(), kind: "info", text: "no agent events yet" }]
-  })
-}
-
-/** Runs a boat command; on failure, undoes what we showed and says why. */
-function run(label: string, args: string[], id?: string) {
-  message = `${label}…`
-  const done = (err: Error | null, errOut = "") => {
-    message = err ? `${label} failed: ${(errOut || err.message).trim().split("\n").pop()}` : `${label} ✓`
-    if (err && id) pending.delete(id), deleted.delete(id)
-    followingId = ""
-    refresh()
+    message = `${action} · ${box.name} ✓`
+  } catch (error) {
+    message = `${action} failed · ${(error as Error).message}`
+  } finally {
+    await refresh(true)
+    changing.delete(box.id)
+    if (panel === "events" && current()?.id === box.id) void loadEvents()
   }
-  if (DEMO) return demo.run(args, done)
-  execFile(BOAT, args, (err, _out, errOut) => done(err, errOut))
 }
 
 // ---------- the picture ----------
@@ -373,10 +271,10 @@ let night = 0
 
 /**
  * How much it is night, 0 to 1, by the local clock (so the system's timezone): night from 20:00 to
- * 06:00, fading over an hour at dusk and at dawn. BOAT_FLEET_TIME=day|night forces it.
+ * 06:00, fading over an hour at dusk and at dawn. GUPLET_FLEET_TIME=day|night forces it.
  */
 function nightness(d = new Date()) {
-  const forced = process.env.BOAT_FLEET_TIME
+  const forced = process.env.GUPLET_FLEET_TIME
   if (forced === "night") return 1
   if (forced === "day") return 0
   const h = d.getHours() + d.getMinutes() / 60
@@ -463,14 +361,14 @@ interface Spot {
  */
 function packSea(sea: Box[], k: number) {
   const spots = new Map<string, Spot>()
-  const top = H * 0.1 // the horizon
-  const bottom = H * 0.98
-  const GAP = 10 // a working ship drifts 4px either way
+  const top = Math.max(9, H * 0.1) // leave room for the selection marker above the mast
+  const bottom = H - 6 // leave room for the label below the hull
+  const GAP = 10 // a sailing ship drifts 4px either way
   let laneTop = top
   let y = -1
   let x = Infinity
   for (const b of sea) {
-    const { w, h } = sizeAt(b.type, "sail", k)
+    const { w, h } = sizeAt(b.sprite, "sail", k)
     if (y < 0 || x + w > W - 4) {
       y = Math.round(y < 0 ? top + h : laneTop + h)
       if (y > bottom) return null
@@ -485,7 +383,7 @@ function packSea(sea: Box[], k: number) {
 }
 function seaSpots(sea: Box[]) {
   // The biggest a ship gets: its fleet's tallest no more than half the water's height, at most 3x.
-  const tallest = Math.max(1, ...sea.map((b) => shipOf(b.type).sail.h))
+  const tallest = Math.max(1, ...sea.map((b) => shipOf(b.sprite).sail.h))
   const most = Math.min(3, (H * 0.5) / tallest)
   const fit = () => {
     for (let k = most; k >= 0.3; k -= 0.05) {
@@ -512,14 +410,14 @@ function seaSpots(sea: Box[]) {
 /** The graveyard: pages of wrecks on the sand, newest first, a wreck about 60% of the screen tall. */
 function deepPages(deep: Box[]) {
   const pages: Map<string, Spot>[] = [new Map()]
-  const tallest = Math.max(1, ...deep.map((b) => shipOf(b.type).wreck.h))
+  const tallest = Math.max(1, ...deep.map((b) => shipOf(b.sprite).wreck.h))
   deepK = Math.max(0.3, Math.min(3, (H * 0.6) / tallest))
   // ponytail: one row of wrecks a page reads clearly; a second row only crowded a short terminal
-  const rows = [Math.round(H + H * 0.93)]
+  const rows = [H + Math.min(H - 6, Math.round(H * 0.93))]
   let row = 0
   let x = 4
   for (const b of deep) {
-    const { w } = sizeAt(b.type, "wreck", deepK)
+    const { w } = sizeAt(b.sprite, "wreck", deepK)
     if (x + w > W - 4) {
       row++
       x = 4 + (row % 2) * 6
@@ -543,7 +441,7 @@ function startMove(id: string, to: Region) {
 }
 
 // Cannonballs fired from behind the camera, explosions, and the planks a deleted ship leaves.
-const shots: { id: string; t0: number; hit: () => void; done?: boolean }[] = []
+const shots: { id: string; t0: number; done?: boolean }[] = []
 const booms: { x: number; y: number; t0: number; big: boolean }[] = []
 
 function drawShip(s: Sprite, pose: Pose, x: number, y: number, o: { flip?: boolean; tilt?: number; murk?: number; sink?: boolean; flag?: number }) {
@@ -556,7 +454,7 @@ function drawShip(s: Sprite, pose: Pose, x: number, y: number, o: { flip?: boole
       let v = s.px[j * s.w + (o.flip ? s.w - 1 - i : i)]!
       if (v < 0) continue
       const wy = top + j + Math.round((i - s.w / 2) * tilt)
-      // The red pennants fly the color of the agent working the ship.
+      // The pennants fly the color of the gup image.
       // Flag reds are at least 2.5x as red as green; the hull's browns at most 1.6x.
       if (o.flag !== undefined) {
         const [r, g, bl] = [(v >> 16) & 255, (v >> 8) & 255, v & 255]
@@ -571,18 +469,16 @@ function drawShip(s: Sprite, pose: Pose, x: number, y: number, o: { flip?: boole
   return { top, s }
 }
 
-function crew(b: Box, x: number, top: number, s: Sprite, flip: boolean, busy: boolean, waterline: number) {
+function crew(b: Box, x: number, top: number, s: Sprite, flip: boolean, sailing: boolean, waterline: number) {
   const seed = hash(b.id)
   const deck = top + s.deck
-  // Crew wear the colors of the agents they work for: one hand per running agent at least.
-  const a = agents.get(b.id)
-  const team = (busy ? a?.running : a?.last ? [a.last] : []) ?? []
-  const SHIRTS = team.length ? team.map((h) => harness(h).color) : [0xd94a3d, 0x3d6fd9, 0xf2efe6, 0x3ecf8e]
-  const n = Math.max(CREW[b.type] ?? 2, busy ? team.length : 0)
+  const color = imageColor(b)
+  const SHIRTS = color === undefined ? [0xd94a3d, 0x3d6fd9, 0xf2efe6, 0x3ecf8e] : [color]
+  const n = CREW[b.sprite] ?? 2
   const at = (fx: number) => x + (flip ? s.w - 1 - Math.round(fx) : Math.round(fx))
   for (let k = 0; k < n; k++) {
-    const shirt = SHIRTS[(team.length ? k : seed + k) % SHIRTS.length]!
-    if (busy) {
+    const shirt = SHIRTS[(seed + k) % SHIRTS.length]!
+    if (sailing) {
       // Hands on deck: walking the deck, hauling, the odd hop.
       const fx = s.w * (0.2 + 0.6 * (0.5 + 0.5 * Math.sin(clock * (0.7 + k * 0.35) + rnd(seed, k) * 6)))
       const hop = Math.sin(clock * 5 + k * 2) > 0.85 ? 1 : 0
@@ -710,9 +606,8 @@ function scene() {
   for (const { b, at, moving, to } of draw) {
     const seed = hash(b.id)
     const underwater = at.y > H + 2
-    const busy = working.has(b.id)
-    const expired = !!b.dataExpiredAt
-    let pose: Pose = underwater ? (expired ? "bones" : "wreck") : busy ? "sail" : "furled"
+    const sailing = b.state === "running"
+    const pose: Pose = underwater ? "wreck" : sailing ? "sail" : "furled"
     let x = at.x
     let y = at.y
     let flip = false
@@ -721,18 +616,17 @@ function scene() {
       tilt = to === "deep" ? 0.35 * Math.min(1, moving * 3) * (1 - moving) : 0
     } else if (!underwater) {
       y += Math.round(Math.sin(clock * 1.6 + (seed & 15)) * 0.8)
-      if (busy) {
+      if (sailing) {
         x += Math.sin(clock * 0.35 + seed) * 4
         flip = Math.cos(clock * 0.35 + seed) < 0
       }
-      if (b.health !== "ok") tilt = 0.18 // listing
+      if (b.state === "failed") tilt = 0.18 // listing
     }
     // Moving between the sea and the graveyard, a ship changes scale along the way.
     const k = moving >= 0 ? (to === "deep" ? seaK + (deepK - seaK) * moving : deepK + (seaK - deepK) * moving) : underwater ? deepK : seaK
-    const sp = look(b.type, pose, k)
-    const who = agents.get(b.id)
+    const sp = look(b.sprite, pose, k)
     const { top } = drawShip(sp, pose, Math.round(x), Math.round(y), {
-      flag: !underwater && who && (who.running[0] ?? who.last) ? harness(who.running[0] ?? who.last).color : undefined,
+      flag: underwater ? undefined : imageColor(b),
       flip,
       tilt,
       murk: underwater && spotsDeep.get(b.id)?.back ? 0.3 : 0,
@@ -748,11 +642,11 @@ function scene() {
         disc(lx, ly, 2.5, 0xffd75e, 0.25 * night * (0.85 + 0.15 * Math.sin(clock * 7 + seed)))
         plot(lx, ly, 0xffe9a8)
       }
-      if (b.state === "error") fire(x, top, sp, seed)
-      else crew(b, Math.round(x), top, sp, flip, busy, Math.round(y))
-      const left = b.archiveAfter ? Date.parse(b.archiveAfter) - Date.now() : Infinity
+      if (b.state === "failed") fire(x, top, sp, seed)
+      else crew(b, Math.round(x), top, sp, flip, sailing, Math.round(y))
+      const left = b.expiresAt ? Date.parse(b.expiresAt) - Date.now() : Infinity
       if (left > 0 && left < 10 * 60_000) gull(x, top, sp, seed)
-      if (b.state !== "running" && b.state !== "idle" && b.state !== "error") bubbles(x, top, sp, seed, true) // starting
+      if (b.state !== "running" && b.state !== "failed") bubbles(x, top, sp, seed, true) // starting
     }
     lastPos.set(b.id, { x: Math.round(x), y: Math.round(y) })
     placed.push({ box: b, x: Math.round(x), y: Math.round(y), top, w: sp.w })
@@ -772,7 +666,6 @@ function scene() {
     if (a >= 1) {
       shot.done = true
       booms.push({ x: tx, y: ty, t0: clock, big: false })
-      shot.hit()
       continue
     }
     // Depth: the ball's apparent size falls off as 1/distance, and so does its screen speed.
@@ -799,33 +692,19 @@ function scene() {
 
 // ---------- the app ----------
 
-function ago(iso: string | null) {
-  if (!iso) return ""
-  const s = (Date.now() - Date.parse(iso)) / 1000
-  return s < 90 ? `${s | 0}s` : s < 5400 ? `${(s / 60) | 0}m` : s < 172800 ? `${(s / 3600) | 0}h` : `${(s / 86400) | 0}d`
-}
-
 function statusOf(b: Box) {
-  if (b.dataExpiredAt) return "bones: snapshot data expired, can't resume"
-  if (regionOf(b.state) === "deep") return b.state === "stopping" ? "sinking (stopping)" : `wreck · stopped ${ago(b.stoppedAt)} ago`
-  if (b.state === "error") return "on fire (error)"
-  if (b.health !== "ok") return `listing (${b.health})`
-  const a = agents.get(b.id)
-  const names = (a?.running ?? []).map((h) => harness(h).name).join(" + ")
-  const parts = [
-    names ? `sails up · ${names} working${a?.model ? ` (${a.model})` : ""}` : `sails furled · idle${a?.last ? ` · last ran ${harness(a.last).name}` : ""}`,
-  ]
-  const left = b.archiveAfter ? Date.parse(b.archiveAfter) - Date.now() : Infinity
-  if (left > 0 && left < 10 * 60_000) parts.push(`auto-stop in ${Math.ceil(left / 60_000)}m`)
-  if (!["running", "idle"].includes(b.state)) parts.push(b.state)
-  return parts.join(" · ")
+  if (b.archived && b.state === "paused") return "paused · archived"
+  if (b.expired && b.state === "paused") return "paused · lease expired"
+  return b.state
 }
 
-const COLORS: Record<Line["kind"], `#${string}`> = { prompt: "#3291ff", reply: "#ededed", tool: "#8f8f8f", info: "#8f8f8f" }
-const MARKS: Record<Line["kind"], string> = { prompt: "›", reply: "‹", tool: "⚙", info: "·" }
 let lastTime = 0
 
 function view(frame: Frame) {
+  if (frame.rect.columns < 24 || frame.rect.rows < 8) {
+    text(frame, frame.rect.x, frame.rect.y, "Resize terminal")
+    return
+  }
   clock = frame.time / 1000
   const dt = Math.min(0.1, clock - lastTime)
   lastTime = clock
@@ -846,7 +725,6 @@ function view(frame: Frame) {
 
   scene()
   drawShader(frame, top!, (x, y) => px[y * W + x] ?? 0)
-  snapshot()
 
   // labels: every ship at sea, and the selected wreck
   for (const p of placed) {
@@ -856,54 +734,47 @@ function view(frame: Frame) {
     if (row < top!.y || row >= top!.y + top!.rows) continue
     const bg = p.y > H ? "#0d3b45" : "#0b4f86"
     const name = truncate(p.box.name, Math.max(6, p.w + 6))
-    const end = text(frame, top!.x + Math.max(0, p.x), row, name, { fg: isSel ? "#ffe14d" : "#ffffff", bg, bold: isSel })
-    // …and who's aboard: the running agents, or the last one, dimmed, on an idle ship.
-    const a = regionOf(p.box.state) === "sea" ? agents.get(p.box.id) : undefined
-    const crewOf = a?.running.length ? a.running : a?.last ? [a.last] : []
-    let at = end
-    for (const h of crewOf) at = text(frame, at, row, ` ${harness(h).name}`, { fg: hex(harness(h).color), bg, dim: !a?.running.length })
+    text(frame, top!.x + Math.max(0, p.x), row, name, { fg: isSel ? "#ffe14d" : "#ffffff", bg, bold: isSel })
   }
   if (pageInfo && camY > H * 0.5) text(frame, top!.x + 1, top!.y, ` ${pageInfo} `, { fg: "#cfefff", bg: "#0d3b45" })
 
   // Two lines under the harbor. First: the selected ship, and the keys when there's room.
   // The keys, most useful first: as many as fit at the right of the two lines.
-  const KEYS = ["[?] help", "[s] stop", "[r] resume", "[⏎] desktop", "[e] events", "[i] details", "[x] delete", "[k] graveyard", "[←→] ship", "[g] refresh", "[q] quit"]
+  const KEYS = ["[?] help", "[p] pause", "[r] raise", "[e] events", "[i] details", "[k] dive", "[←→] ship", "[q] quit"]
   let nextKey = 0
   const keysAt = (y: number, from: number) => {
     let s = ""
     while (nextKey < KEYS.length && from + s.length + KEYS[nextKey]!.length + 4 < info!.x + info!.columns) s += (s ? "  " : "") + KEYS[nextKey++]
-    if (s) text(frame, info!.x + info!.columns - s.length - 1, y, s, { fg: "#6b7280" })
+    if (s) text(frame, info!.x + info!.columns - s.length - 1, y, s, { fg: "#9aa3ad" })
   }
-  let used = info!.x + 1
-  if (box) {
-    used = text(frame, used, info!.y, box.name, { fg: "#ffe14d", bold: true })
-    used = text(frame, used + 1, info!.y, truncate(`${box.type} · ${statusOf(box)}`, info!.columns - used - 2), { fg: "#8f8f8f" })
+  let used = text(frame, info!.x + 1, info!.y, DEMO ? "guplet fleet · demo" : "guplet fleet", { fg: "#60ccae", bold: true })
+  if (box && used + 4 < info!.columns) {
+    const summary = [box.name, plain(box.size ?? ""), statusOf(box)].filter(Boolean).join(" · ")
+    used = text(frame, used + 2, info!.y, truncate(summary, info!.columns - used - 3), { fg: "#ffe14d" })
   }
-  // Second: what just happened, else the agent's latest event, else the fleet in numbers.
-  if (box) follow(box)
-  const last = lines[lines.length - 1]
   const sea = seaList().length
-  const second = message
-    ? { s: message, fg: "#f5a623" as const }
-    : last && last.kind !== "info"
-      ? { s: `${new Date(last.at).toTimeString().slice(0, 5)} ${MARKS[last.kind]} ${last.text}`, fg: COLORS[last.kind] }
-      : { s: `${sea} at sea · ${working.size} working · ${boxes.length - sea} in the graveyard`, fg: "#8f8f8f" as const }
+  const counts = boxes.length ? `${sea} at sea · ${boxes.length - sea} in the graveyard` : "No gups in this fleet"
+  const notice = refreshError ? `List failed · ${refreshError}` : message
+  const second = { s: notice || counts, fg: notice ? "#f5a623" as const : "#8f8f8f" as const }
   keysAt(info!.y, used)
   const secondEnd = text(frame, info!.x + 1, info!.y + 1, truncate(second.s, info!.columns - 2), { fg: second.fg })
   keysAt(info!.y + 1, secondEnd)
 
   if (panel === "help") drawPanel(frame, "keys", HELP.map(([k, d]) => ({ s: `${k.padEnd(9)}${d}` })), 40)
   if (panel === "details" && box) drawPanel(frame, box.name, detailsOf(box), 90)
-  if (panel === "events" && box) {
+  if (panel === "events") {
     const w = Math.min(110, frame.rect.columns - 4)
-    const all = lines.flatMap((l) =>
-      wrap(`${new Date(l.at).toTimeString().slice(0, 5)} ${MARKS[l.kind]} ${l.text}`, w - 4).map((s) => ({ s, fg: COLORS[l.kind] })),
-    )
+    const all = events.flatMap((event) => {
+      const time = new Date(event.createdAt).toTimeString().slice(0, 5)
+      const line = `${time} · ${plain(event.type)} · ${plain(event.message)}`
+      const fg = event.severity === "error" || event.severity === "warning" ? "#f5a623" : "#e8eef5"
+      return wrap(line, w - 4).map((s) => ({ s, fg: fg as `#${string}` }))
+    })
     const room = Math.max(1, frame.rect.rows - 6)
     scrollBack = Math.max(0, Math.min(scrollBack, all.length - room))
     const end = all.length - scrollBack
-    const title = `${box.name} events${scrollBack ? ` (↑ ${scrollBack} more below)` : ""}`
-    drawPanel(frame, title, all.slice(Math.max(0, end - room), end), w)
+    const title = `${box?.name ?? "Gup"} events`
+    drawPanel(frame, title, all.length ? all.slice(Math.max(0, end - room), end) : [{ s: eventStatus }], w)
   }
 }
 
@@ -911,7 +782,7 @@ function view(frame: Frame) {
 function drawPanel(frame: Frame, title: string, rows: { s: string; fg?: `#${string}` }[], max: number) {
   const w = Math.min(frame.rect.columns - 2, Math.max(title.length + 8, ...rows.map((r) => r.s.length + 4)), max)
   const out = [{ s: `╭─ ${truncate(title, w - 6)} `.padEnd(w - 1, "─") + "╮", fg: "#ffe14d" as const }]
-  for (const r of rows) out.push({ s: `│ ${truncate(r.s, w - 4).padEnd(w - 4)} │`, fg: r.fg ?? "#e8eef5" })
+  for (const r of rows.slice(0, frame.rect.rows - 2)) out.push({ s: `│ ${truncate(r.s, w - 4).padEnd(w - 4)} │`, fg: r.fg ?? "#e8eef5" })
   out.push({ s: "╰" + "─".repeat(w - 2) + "╯", fg: "#ffe14d" })
   const x = frame.rect.x + Math.max(0, Math.floor((frame.rect.columns - w) / 2))
   const y = frame.rect.y + Math.max(0, Math.floor((frame.rect.rows - out.length) / 2))
@@ -919,44 +790,43 @@ function drawPanel(frame: Frame, title: string, rows: { s: string; fg?: `#${stri
 }
 
 function detailsOf(b: Box) {
-  const a = agents.get(b.id)
-  const when = (t: string | null) => (t ? `${new Date(t).toLocaleString()} (${ago(t)} ago)` : "—")
+  const when = (t?: string) => t && Date.parse(t) > 0 ? new Date(t).toLocaleString() : "—"
   const rows: [string, string][] = [
     ["id", b.id],
-    ["type", b.type],
-    ["state", `${b.state} · ${statusOf(b)}`],
-    ["health", b.health],
+    ["image", b.os || b.image || "—"],
+    ["size", b.size || "—"],
+    ["resources", b.vcpu ? `${b.vcpu} vCPU · ${b.memoryMiB ?? "—"} MiB · ${b.diskGiB ?? "—"} GiB` : "—"],
+    ["state", statusOf(b)],
+    ["location", b.location || "—"],
     ["created", when(b.createdAt)],
-    ["stopped", when(b.stoppedAt)],
-    ["auto-stop", b.archiveAfter ? new Date(b.archiveAfter).toLocaleString() : "—"],
-    ["data expired", b.dataExpiredAt ? new Date(b.dataExpiredAt).toLocaleString() : "—"],
-    ["agents", a?.running.length ? a.running.map((h) => harness(h).name).join(", ") + " working" : a?.last ? `idle · last ${harness(a.last).name}` : "—"],
-    ["model", a?.model || "—"],
-    ["desktop", desktopUrls.get(b.id) ?? "press ⏎ to open"],
+    ["lease ends", when(b.expiresAt)],
+    ["delete at", when(b.deleteAt)],
   ]
-  return rows.map(([k, v]) => ({ s: `${k.padEnd(13)}${v}` }))
+  if (b.message) rows.push(["status", b.message])
+  return rows.map(([k, v]) => ({ s: `${k.padEnd(13)}${plain(v)}` }))
 }
 
-/** `boat desktop` only prints the URL when it isn't on a terminal, as here: open it ourselves. */
-function openDesktop(box: Box) {
-  message = `opening desktop of ${box.name}…`
-  if (DEMO) return void setTimeout(() => (message = `(demo) would open ${box.name}'s desktop`), 500)
-  execFile(BOAT, ["desktop", box.id, "--json"], (err, out, errOut) => {
-    let url = ""
-    try {
-      const j = JSON.parse(out)
-      url = j.viewerUrl ?? j.desktopUrl ?? ""
-    } catch {}
-    if (err || !url) return void (message = `opening desktop failed: ${(errOut || err?.message || "no URL in reply").trim().split("\n").pop()}`)
-    desktopUrls.set(box.id, url)
-    execFile(process.platform === "darwin" ? "open" : "xdg-open", [url], (e) => {
-      message = e ? `open ${url}` : `opened ${box.name}'s desktop in your browser`
+async function openDesktop(box: Box) {
+  if (DEMO) {
+    message = `Demo · would open ${box.name}'s desktop`
+    return
+  }
+  message = `Opening desktop · ${box.name}…`
+  try {
+    const url = await desktopUrl(box.id)
+    const browser = process.platform === "darwin" ? ["open", []] as const
+      : process.platform === "win32" ? ["rundll32", ["url.dll,FileProtocolHandler"]] as const
+        : ["xdg-open", []] as const
+    execFile(browser[0], [...browser[1], url.href], (error) => {
+      message = error ? "Could not open the browser" : `Opened desktop · ${box.name}`
     })
-  })
+  } catch (error) {
+    message = `Desktop failed · ${(error as Error).message}`
+  }
 }
 
-function fireAt(id: string, then: () => void) {
-  shots.push({ id, t0: clock, hit: then })
+function fireAt(id: string) {
+  shots.push({ id, t0: clock })
 }
 
 function keys(key: Key) {
@@ -975,23 +845,20 @@ function keys(key: Key) {
     pick(list[(i + by + list.length) % Math.max(1, list.length)])
   }
   const is = (...names: string[]) => names.some((n) => matchesShortcut(key, n))
+  const prior = confirm
+  confirm = null
+  if (prior) message = ""
   if (key.text === "?") return (panel = panel === "help" ? null : "help"), true
   if (panel === "events" && is("up", "k")) return scrollBack++, true
   if (panel === "events" && is("down", "j")) return (scrollBack = Math.max(0, scrollBack - 1)), true
-  if (panel && !is("ctrl+c", "q")) {
-    // Any key closes the box; e and i switch to theirs if it wasn't the one open.
-    const was = panel
-    panel = null
-    if (is("e") && was !== "events") return (panel = "events"), (scrollBack = 0), true
-    if (is("i") && was !== "details") return (panel = "details"), true
+  if (is("e") && panel !== "events") {
+    panel = "events"
+    scrollBack = 0
+    void loadEvents()
     return true
   }
-  if (is("e")) return (panel = "events"), (scrollBack = 0), true
-  if (is("i")) return (panel = "details"), true
-  if (is("q", "ctrl+c")) {
-    follower?.kill()
-    process.exit(0)
-  }
+  if (is("i") && panel !== "details") return (panel = "details"), true
+  if (panel) return (panel = null), true
   if (is("right", "tab")) return step(1), true
   if (is("left", "shift+tab")) return step(-1), true
   const dive = () => pick(deepList().find((b) => b.id === lastDeep) ?? deepList()[0])
@@ -999,156 +866,106 @@ function keys(key: Key) {
   if (is("down")) return dive(), true
   if (is("up")) return surface(), true
   if (is("k")) return (box && regionOf(box.state) === "deep" ? surface() : dive()), true
-  if (is("g")) return (message = "refreshing…"), refresh(), true
+  if (is("g")) return (message = ""), void refresh(true), true
   if (!box) return false
-  const deep = regionOf(box.state) === "deep"
+  if (!is("enter", "d", "r", "p", "s", "x")) return false
+  if (changing.has(box.id)) return (message = `Operation in progress · ${box.name}`), true
   if (is("enter", "d")) {
-    if (box.state !== "running" && box.state !== "idle") message = `${box.name} is ${deep ? "in the graveyard" : box.state}; press r to raise it first`
-    else openDesktop(box)
+    if (box.state === "running") void openDesktop(box)
+    else message = `Desktop requires a running gup · ${box.name}`
     return true
   }
   if (is("r")) {
-    if (!deep) message = `${box.name} is already afloat`
-    else if (box.dataExpiredAt) message = `${box.name}'s snapshot data expired; it can't be raised`
-    else if (box.state === "stopping") message = `${box.name} is still sinking; wait for it to settle`
-    else {
-      setLocal(box.id, "starting")
-      run(`raising ${box.name}`, ["resume", box.id, "--no-wait"], box.id)
-    }
+    if (box.state === "paused" || box.state === "stopped") void run(box.state === "paused" ? "resume" : "start", box)
+    else message = `Raise a paused or stopped gup · ${box.name} is ${box.state}`
     return true
   }
-  if (is("s")) {
-    if (deep) message = `${box.name} is already in the graveyard`
-    else if (confirm?.action !== "stop" || confirm.id !== box.id) (confirm = { action: "stop", id: box.id }), (message = `press s again to sink ${box.name} (stop; resume later with r)`)
-    else {
-      confirm = null
-      const id = box.id
-      fireAt(id, () => setLocal(id, "stopping"))
-      run(`stopping ${box.name}`, ["stop", id], id)
-    }
+  if (is("p")) {
+    if (box.state === "running") void run("pause", box)
+    else message = `Pause a running gup · ${box.name} is ${box.state}`
     return true
   }
-  if (is("x")) {
-    if (confirm?.action !== "delete" || confirm.id !== box.id)
-      (confirm = { action: "delete", id: box.id }), (message = `press x again to DELETE ${box.name} and all its data, for good`)
-    else {
-      confirm = null
-      const id = box.id
-      const blowUp = () => {
-        const p = lastPos.get(id)
-        const drawn = placed.find((q) => q.box.id === id)
-        if (p) booms.push({ x: p.x + (drawn?.w ?? 10) / 2, y: p.y - 4, t0: clock, big: true })
-        deleted.set(id, Date.now())
-        boxes = boxes.filter((b) => b.id !== id)
-        const next = (deep ? deepList() : seaList())[0]
-        selId = next?.id ?? ""
-      }
-      if (deep) blowUp()
-      else fireAt(id, blowUp)
-      run(`deleting ${box.name}`, ["delete", id, "--yes"], id)
-    }
-    return true
+  const action = is("x") ? "delete" : "stop"
+  if (action === "stop" && !["running", "paused"].includes(box.state)) {
+    message = `Stop a running or paused gup · ${box.name} is ${box.state}`
+  } else if (prior?.action === action && prior.id === box.id && prior.until >= Date.now()) {
+    void run(action, box)
+  } else {
+    confirm = { action, id: box.id, until: Date.now() + settings.confirmationMs }
+    message = action === "delete" ? `Press x again to permanently delete ${box.name}`
+      : `Press s again to stop ${box.name} and keep its disk`
   }
-  return false
+  return true
 }
 
 // ---------- a made-up fleet, for trying the harbor without touching real sandboxes ----------
 
 const demo = (() => {
   const minutes = (m: number) => new Date(Date.now() + m * 60_000).toISOString()
-  const mk = (i: number, name: string, type: string, state: string, extra: Partial<Box> = {}): Box => ({
-    id: `bx_demo${String(i).padStart(4, "0")}`,
-    name,
-    type,
-    state,
-    health: "ok",
-    createdAt: minutes(-300 + i),
-    stoppedAt: regionOf(state) === "deep" ? minutes(-i * 37) : null,
-    archiveAfter: minutes(50),
-    dataExpiredAt: null,
-    ...extra,
+  const mk = (id: string, size: string, phase: string, extra: Partial<Gup> = {}): Gup => ({
+    id, size, phase, os: "toolbox", createdAt: minutes(-300), expiresAt: minutes(50), ...extra,
   })
-  const fleet: Box[] = [
-    mk(1, "flagship", "xlarge", "running"),
-    mk(2, "ci-runner", "large", "running"),
-    mk(3, "scratch", "small", "idle"),
-    mk(4, "docs-site", "default", "running", { archiveAfter: minutes(4) }),
-    mk(5, "broken-build", "default", "error"),
-    mk(6, "flaky-net", "large", "running", { health: "degraded" }),
+  const fleet: Gup[] = [
+    mk("gup-flagship", "l", "Running", { os: "claude-code" }),
+    mk("gup-ci-runner", "m4", "Running", { os: "codex" }),
+    mk("gup-scratch", "s", "Starting", { os: "ubuntu-24.04" }),
+    mk("gup-docs-site", "m", "Running", { expiresAt: minutes(4) }),
+    mk("gup-broken-build", "m", "Failed", { message: "Guest did not become ready" }),
+    mk("gup-workstation", "xl", "Running", { os: "omarchy" }),
+    mk("gup-nightly", "l", "Paused", { pausedAt: minutes(-37), archived: true }),
+    mk("gup-migration", "s", "Stopped"),
+    mk("gup-preview", "m", "Paused", { pausedAt: minutes(-18), expired: true }),
   ]
-  const types = ["default", "default", "large", "small", "default", "xlarge"]
-  for (let i = 0; i < 40; i++)
-    fleet.push(mk(100 + i, `old-task-${i}`, types[i % types.length]!, "stopped", i % 9 === 8 ? { dataExpiredAt: minutes(-60) } : {}))
-  const busy = new Set(["bx_demo0001", "bx_demo0002", "bx_demo0006"])
+  const recorded = new Map<string, FleetEvent[]>()
+  let eventId = 1
+  const record = (id: string, type: string, message: string) => {
+    const history = recorded.get(id) ?? []
+    history.push({ id: eventId++, type, severity: "info", message, createdAt: minutes(0) })
+    recorded.set(id, history)
+  }
+  for (const gup of fleet) record(gup.id, "created", `${gup.os} · ${gup.size}`)
   return {
-    fleet: async () => ({
-      list: fleet.map((b) => ({ ...b })),
-      agents: new Map<string, { running: string[]; last: string; model: string }>([
-        ["bx_demo0001", { running: ["claude-code", "codex"], last: "claude-code", model: "opus-5-5" }],
-        ["bx_demo0002", { running: ["codex"], last: "codex", model: "gpt-6.1-sol" }],
-        ["bx_demo0003", { running: [], last: "pi", model: "" }],
-        ["bx_demo0004", { running: [], last: "claude-code", model: "" }],
-        ["bx_demo0006", { running: ["antigravity"], last: "antigravity", model: "gemini-3-pro" }],
-      ]),
-    }),
-    events: (b: Box): Line[] =>
-      busy.has(b.id)
-        ? [
-            { id: "1", at: Date.now() - 60_000, kind: "prompt", text: "fix the failing tests and open a PR" },
-            { id: "2", at: Date.now() - 50_000, kind: "tool", text: "Bash npm test" },
-            { id: "3", at: Date.now() - 20_000, kind: "reply", text: "Two tests fail on a stale snapshot; updating it now." },
-          ]
-        : [{ id: "-", at: Date.now(), kind: "info", text: "no agent events yet" }],
-    run: (args: string[], done: (err: Error | null) => void) => {
-      const b = fleet.find((x) => x.id === args[1])
-      setTimeout(() => {
-        if (b && args[0] === "stop") Object.assign(b, { state: "stopped", stoppedAt: new Date().toISOString() })
-        if (b && args[0] === "resume") Object.assign(b, { state: "running", stoppedAt: null, archiveAfter: minutes(60) })
-        if (b && args[0] === "delete") fleet.splice(fleet.indexOf(b), 1)
-        done(null)
-      }, 2500)
+    list: () => fleet,
+    events: (id: string) => recorded.get(id) ?? [],
+    run: async (action: Action, id: string) => {
+      await new Promise((resolve) => setTimeout(resolve, 1200))
+      const index = fleet.findIndex((gup) => gup.id === id)
+      const gup = fleet[index]
+      if (!gup) throw new Error("gup no longer exists")
+      if (action === "delete") {
+        fleet.splice(index, 1)
+      } else {
+        gup.phase = action === "pause" ? "Paused" : action === "stop" ? "Stopped" : "Running"
+        gup.pausedAt = gup.phase === "Paused" ? minutes(0) : undefined
+        gup.archived = false
+        gup.expired = false
+        if (gup.phase === "Running") gup.expiresAt = minutes(60)
+      }
+      record(id, action, action === "delete" ? "Deleted" : gup.phase)
     },
   }
 })()
 
-// ---------- dev: BOAT_FLEET_SNAP=<dir> saves the picture once a second, and BOAT_FLEET_KEYS
-// presses keys on a schedule ("2:s,2.5:s,9:k"), so animations can be checked frame by frame ----------
-
-let snapped = -1
-function snapshot() {
-  const dir = process.env.BOAT_FLEET_SNAP
-  if (!dir || !loaded) return
-  const second = Math.floor(clock * 2) / 2
-  if (second === snapped) return
-  snapped = second
-  const P = createRequire(import.meta.url)(`${process.env.HOME}/.claude/skills/codixel/core/pixel.js`)
-  const buf = new P.Buf(W, H)
-  for (let i = 0; i < W * H; i++) {
-    const c = px[i]!
-    buf.px[i] = (0xff000000 | ((c & 255) << 16) | (c & 0xff00) | ((c >> 16) & 255)) >>> 0
-  }
-  P.save(buf, `${dir}/t${second.toFixed(1).padStart(5, "0")}.png`)
-  if (second >= Number(process.env.BOAT_FLEET_SNAP_UNTIL ?? 12)) process.exit(0)
-}
-
-// Sign in with the CLI before taking over the terminal.
-if (!DEMO) {
-  const status = spawnSync(BOAT, ["status", "--json"], { encoding: "utf8" })
-  if (status.error) {
-    console.error(`can't run ${BOAT}: ${status.error.message}. Install the boat CLI, set BOAT_BIN, or try BOAT_FLEET_DEMO=1.`)
-    process.exit(1)
-  }
-  let signedIn = false
+if (process.argv.includes("--help") || process.argv.includes("-h")) {
+  console.log("Usage: guplet-fleet [--demo]\nUses the current guplet CLI login. Press ? for keys.")
+} else {
   try {
-    signedIn = JSON.parse(status.stdout).account?.signedIn === true
-  } catch {}
-  if (!signedIn && spawnSync(BOAT, ["login"], { stdio: "inherit" }).status !== 0) process.exit(1)
-}
-
-refresh()
-setInterval(refresh, DEMO ? 3000 : 15_000)
-const app = runApp({ fps: 15, view, keys })
-for (const step of (process.env.BOAT_FLEET_KEYS ?? "").split(",").filter(Boolean)) {
-  const [at, name] = step.split(":")
-  setTimeout(() => app.press(name!), Number(at) * 1000)
+    updateFleet((DEMO ? demo.list() : await listGups()).map(toBox))
+    const app = runApp({
+      fps: 15,
+      view,
+      keys(key) {
+        if (matchesShortcut(key, "q")) {
+          app.exit()
+          return true
+        }
+        return keys(key)
+      },
+    })
+    setInterval(() => void refresh(), settings.refreshMs)
+  } catch (error) {
+    console.error(`guplet fleet · ${(error as Error).message}`)
+    if (!DEMO) console.error(`Check ${gupletBin} gup list or run ${gupletBin} login.`)
+    process.exitCode = 1
+  }
 }

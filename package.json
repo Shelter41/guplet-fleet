@@ -1,21 +1,18 @@
 {
-  "name": "boat-fleet",
+  "name": "guplet-fleet",
+  "version": "0.1.0",
   "private": true,
+  "description": "A pixel-art terminal dashboard for your guplet fleet",
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "dev": "node app.ts",
-    "build": "scriptc build app.ts -o app",
-    "start": "./app"
+    "start": "node app.ts",
+    "test": "node --test test/guplet.test.ts"
   },
   "dependencies": {
-    "tui": "^0.3.0"
+    "tui": "0.3.0"
   },
-  "devDependencies": {
-    "scriptc": "^0.5.1"
-  },
-  "version": "0.1.0",
-  "description": "Pixel-art TUI for your Boat sandbox VMs: ships at sea, a graveyard below",
-  "license": "MIT",
   "engines": {
     "node": ">=24"
   }
