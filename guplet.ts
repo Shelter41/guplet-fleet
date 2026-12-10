@@ -76,7 +76,7 @@ export async function desktopUrl(id: string): Promise<URL> {
   throw new Error("guplet did not return a valid desktop URL")
 }
 
-export function shipSize(gup: Gup): string {
+export function submarineSize(gup: Gup): string {
   if (gup.size === "xs" || gup.size === "s") return "small"
   if (gup.size === "m") return "default"
   if (gup.size === "m4" || gup.size === "l") return "large"

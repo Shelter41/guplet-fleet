@@ -3,7 +3,7 @@ import { test } from "node:test"
 import { fileURLToPath } from "node:url"
 
 process.env.GUPLET_BIN = fileURLToPath(new URL("./fixtures/guplet.cjs", import.meta.url))
-const { listGups, listEvents, changeGup, desktopUrl, shipSize } = await import("../guplet.ts")
+const { listGups, listEvents, changeGup, desktopUrl, submarineSize } = await import("../guplet.ts")
 
 test("fleet JSON preserves phase and accepts a null list from the CLI", async () => {
   const items = await listGups()
@@ -37,10 +37,10 @@ test("desktop accepts HTTP(S) links and rejects other schemes", async () => {
   delete process.env.FLEET_FIXTURE
 })
 
-test("ship sizes support catalogue and custom gups", () => {
+test("submarine sizes support catalogue and custom gups", () => {
   const gup = { id: "gup-1", phase: "Running", createdAt: "2026-12-01T10:00:00Z" }
-  assert.equal(shipSize({ ...gup, size: "xs" }), "small")
-  assert.equal(shipSize({ ...gup, size: "m4" }), "large")
-  assert.equal(shipSize({ ...gup, size: "custom", vcpu: 8 }), "xlarge")
-  assert.equal(shipSize({ ...gup, size: "custom", memoryMiB: 6144 }), "large")
+  assert.equal(submarineSize({ ...gup, size: "xs" }), "small")
+  assert.equal(submarineSize({ ...gup, size: "m4" }), "large")
+  assert.equal(submarineSize({ ...gup, size: "custom", vcpu: 8 }), "xlarge")
+  assert.equal(submarineSize({ ...gup, size: "custom", memoryMiB: 6144 }), "large")
 })

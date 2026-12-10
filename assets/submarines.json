@@ -1,0 +1,84 @@
+{
+  "palette": {
+    "#": "132743",
+    "H": "fff0bb",
+    "Y": "ffd050",
+    "O": "e7842c",
+    "V": "a94b37",
+    "G": "b0f6f3",
+    "C": "53d1e4",
+    "B": "2683ad",
+    "D": "205176",
+    "M": "f0e8cd",
+    "P": "8aa6b3",
+    "S": "516783"
+  },
+  "paint": {
+    "small": { "H": "ffe0b2", "Y": "ff914d", "O": "dc5638", "V": "9c3b3a" },
+    "default": { "H": "e9ffbd", "Y": "b4df56", "O": "74a93f", "V": "3d6d43" },
+    "large": { "H": "b1f5ff", "Y": "43d4c5", "O": "239eac", "V": "24617a" },
+    "xlarge": {}
+  },
+  "hulls": {
+    "small": [
+      "........####.......",
+      "......##GGCB###....",
+      ".....#GGCCBBDDD#...",
+      ".#..#GCCBBDD###H#..",
+      "#P##HHHHHHHHHYYYY#.",
+      "#S#YYOYYYYYYYYYYHO#",
+      ".##YYOY#P#YYYYYOOO#",
+      "..#OOOY#S#OOOOOOOV#",
+      "...##VVVVVVVVVVV##.",
+      ".....###########..."
+    ],
+    "default": [
+      "............####...........",
+      "............#PS#...........",
+      ".........###HHH###.........",
+      "........#HGGGGCCBH##.......",
+      ".##....#HGCCBBBBBDHY##.....",
+      "#PS#..#HHDDDDDDDDDYYYY##...",
+      ".#S###YYYYYYYYYYYYYYYYMH#..",
+      "..##S#YYYYY##YY##YYYOOYHO#.",
+      "...#S#OOYY#BP##BP#YYOOOOV#.",
+      "....##OOOO#DS##DS#OOOOVV#..",
+      "......###VVVVVVVVVVVV##....",
+      ".........#######VV###......",
+      "................###........"
+    ],
+    "large": [
+      "...................#####.........",
+      "...................#HPS#.........",
+      "......####......####HS#####......",
+      ".....#HYOO#....#HHHHHHHHHYO##....",
+      "....#HYOS#...##HGGGGGCCCCBHYOO##.",
+      "...#HYVS#..##HHGCCCBBBBDDHHYYYY#.",
+      ".#.#HOS####YYYHCCBBDDDDDDHYYYMHY#",
+      "#P##OS#HHYYYYYYYYYYYYYYYYYYYYOHY#",
+      "#S#SS#YYYYYY###YY###YYY###YYOVOO#",
+      "#P#SS#YOOO#GB#OY#GB#OY#GB#OOVOV#.",
+      ".#####OOOY#BD#OO#BD#OO#BD#VVVV#..",
+      "......###VVVVVVVVVVVVVVVVVV###...",
+      ".........#####VVVVVVV######......",
+      ".............#########..........."
+    ],
+    "xlarge": [
+      "....................######..............",
+      "....................#HHOP#..............",
+      ".......................#P#..............",
+      "......###..........#####P######.........",
+      ".....#HHY#........#HHHHHHHHHYYO###......",
+      "....#HYOOS#......#HGGGGGGGCCBBHHYY##....",
+      "....#HYOS#.....##HGCCCCBBBBDDDHYHYYO##..",
+      ".##.#HYV#######HHHGGCBBDDDDDDDHYHYYYYO#.",
+      "#PS##OV#HHHHHHYYYYYYYYYYYYYYYYYHYYYYMHY#",
+      "#SS#SS#YYYOOYYYYYY###YYYYYY#####YYOYYHO#",
+      "#PS#SS#YOOOOYYYYY#GBP#YYY#GBBBP#YYOOOVO#",
+      ".####S#OOOOOYYYYY#BDS#YYY#BDDDS#OOOOOV#.",
+      ".....###OVVOOYYYYY###YYYYY#####YOOOOOV#.",
+      "........###VVVVVOVVVVOVVVVOVVVVVVVV##...",
+      "...........########################....."
+    ]
+  }
+}

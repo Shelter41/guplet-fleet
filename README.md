@@ -1,6 +1,6 @@
 # guplet fleet
 
-A pixel-art terminal dashboard for your [guplet](https://guplet.com) fleet. Each gup is a ship. Running gups sail, starting gups keep their sails furled, and paused or stopped gups settle in the graveyard. Ship size follows the gup's resources, Claude Code and Codex images fly their own colors, and the harbor changes with your local time.
+A pixel-art terminal dashboard for your [guplet](https://guplet.com) fleet. Each gup is a pixel-art submarine. Running gups cruise with headlights and bubble trails. Paused and stopped gups settle on the seabed with their lights off. Hull size follows the gup's resources, and the reef changes with your local time.
 
 ![The guplet fleet demo in a terminal](assets/guplet-fleet.png)
 
@@ -24,8 +24,8 @@ npm start
 
 | Key | Action |
 | --- | --- |
-| ← / → / Tab | Select a ship |
-| ↓ / ↑ / k | Dive, surface, or toggle between them |
+| ← / → / Tab | Select a gup |
+| ↓ / ↑ / k | View the seabed, return to open water, or toggle between them |
 | i | Gup details |
 | e | Lifecycle events for the selected gup |
 | Enter / d | Open the browser desktop on a running gup with desktop support |
@@ -40,6 +40,6 @@ Set `GUPLET_BIN` to use a CLI outside your PATH. Set `GUPLET_FLEET_TIME=day` or 
 
 ## Credits
 
-Forked from [Boat Fleet](https://github.com/alecharmon/boat-fleet) by Alec Harmon. The terminal renderer, original ship and harbor art, and asset tools come from that project. The checked-in assets are ready to use. The asset tools were originally run with [codixel](https://github.com/mankidev/codixel) against reference images that were not included upstream.
+Forked from [Boat Fleet](https://github.com/alecharmon/boat-fleet) by Alec Harmon. The terminal renderer and reef scenery come from that project. The reef was originally pixelated with [codixel](https://github.com/mankidev/codixel) from references that were not included upstream. The submarine sprites are original and live in [assets/submarines.json](assets/submarines.json).
 
 Released under the [MIT license](LICENSE).
